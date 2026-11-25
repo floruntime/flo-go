@@ -316,6 +316,19 @@ func (w *WorkflowClient) Cancel(runID string, opts *WorkflowCancelOptions) error
 	return err
 }
 
+// RunDelete deletes an ended workflow run and its history; its id and
+// idempotency key may then start a new run. A run that hasn't ended is
+// refused (IsRunLive): cancel it first. A run the server doesn't
+// hold, a delete resent after it applied included, is an error that
+// IsNotFound reports.
+func (w *WorkflowClient) RunDelete(runID string, opts *WorkflowCancelOptions) error {
+	if opts == nil {
+		opts = &WorkflowCancelOptions{}
+	}
+	_, err := w.client.sendAndCheck(OpWorkflowRunDelete, w.client.getNamespace(opts.Namespace), []byte(runID), nil, nil, false)
+	return err
+}
+
 // History returns one page of a run's history, oldest first unless
 // NewestFirst. Pass the page's Cursor in the next call's options to read
 // on. An ended run's whole output is its workflow_output event, when
@@ -328,7 +341,8 @@ func (w *WorkflowClient) History(runID string, opts *RunHistoryOptions) (*RunHis
 
 // ListRuns returns one page of runs, newest first: name's runs, or every
 // workflow's when name is empty. Pass the result's Cursor in the next call's
-// options to read the next page; a page can be short while more follow.
+// options to read the next page; a page can be short, even empty, while
+// more follow.
 func (w *WorkflowClient) ListRuns(name string, opts *WorkflowListRunsOptions) (*WorkflowRunListResult, error) {
 	if opts == nil {
 		opts = &WorkflowListRunsOptions{}

@@ -129,6 +129,38 @@ func (a *ActionClient) Info(name string, opts *ActionInfoOptions) (*ActionInfo, 
 	return decodeActionInfoAnswer(resp.Data)
 }
 
+// ListRuns returns one page of an action's runs, newest first. Pass the
+// page's Cursor as the next call's After to read on; a page can hold fewer
+// than Limit, even none, while more follow.
+func (a *ActionClient) ListRuns(name string, opts *ActionListRunsOptions) (*ActionRunListResult, error) {
+	if opts == nil {
+		opts = &ActionListRunsOptions{}
+	}
+	if opts.Limit > MaxActionListRunsLimit {
+		return nil, fmt.Errorf("flo: list runs limit %d, at most %d", opts.Limit, MaxActionListRunsLimit)
+	}
+	if opts.After != nil && (opts.After.RunID == "" || len(opts.After.RunID) > maxActionRunID) {
+		return nil, fmt.Errorf("flo: list runs cursor's run id is %d bytes, 1 to %d", len(opts.After.RunID), maxActionRunID)
+	}
+	resp, err := a.client.sendAndCheck(OpActionListRuns, a.client.getNamespace(opts.Namespace), []byte(name), encodeActionListRunsBody(opts), nil, false)
+	if err != nil {
+		return nil, err
+	}
+	return decodeActionListRunsAnswer(resp.Data)
+}
+
+// RunDelete deletes an ended action run and its history; its id may then
+// name a new run. A run that hasn't ended is refused (IsRunLive). A
+// run the server doesn't hold, a delete resent after it applied included,
+// is an error that IsNotFound reports.
+func (a *ActionClient) RunDelete(runID string, opts *ActionStatusOptions) error {
+	if opts == nil {
+		opts = &ActionStatusOptions{}
+	}
+	_, err := a.client.sendAndCheck(OpActionRunDelete, a.client.getNamespace(opts.Namespace), []byte(runID), nil, nil, false)
+	return err
+}
+
 // List returns one page of the namespace's actions. Pass the result's
 // Cursor in the next call's options to read the next page.
 func (a *ActionClient) List(opts *ActionListOptions) (*ActionListResult, error) {
@@ -253,8 +285,8 @@ func decodeActionStatusAnswer(data []byte) (*ActionRunStatus, error) {
 }
 
 // decodeActionInfoAnswer reads action.info's answer: owner, version,
-// timeout_ms, max_attempts, created_at_ms, ready, ready_capped,
-// too_many_runs, then nine optional u64 counts and latencies.
+// timeout_ms, max_attempts, created_at_ms, five u64 counts,
+// latency_sampled, latency_count, then four optional u64 latencies.
 func decodeActionInfoAnswer(data []byte) (*ActionInfo, error) {
 	r := bodyReader{buf: data}
 	info := &ActionInfo{
@@ -263,12 +295,15 @@ func decodeActionInfoAnswer(data []byte) (*ActionInfo, error) {
 		TimeoutMS:   r.u64(),
 		MaxAttempts: r.u32(),
 		CreatedAtMS: int64(r.u64()),
-		Ready:       r.u64(),
-		ReadyCapped: r.bool(),
-		TooManyRuns: r.bool(),
 	}
-	for _, f := range []**uint64{&info.Running, &info.Completed, &info.Failed, &info.TimedOut,
-		&info.LatencyCount, &info.LatencyAvgMS, &info.LatencyP50MS, &info.LatencyP95MS, &info.LatencyMaxMS} {
+	info.Pending = r.u64()
+	info.Running = r.u64()
+	info.Completed = r.u64()
+	info.Failed = r.u64()
+	info.TimedOut = r.u64()
+	info.LatencySampled = r.bool()
+	info.LatencyCount = r.u64()
+	for _, f := range []**uint64{&info.LatencyAvgMS, &info.LatencyP50MS, &info.LatencyP95MS, &info.LatencyMaxMS} {
 		if r.present() {
 			v := r.u64()
 			*f = &v
@@ -278,4 +313,76 @@ func decodeActionInfoAnswer(data []byte) (*ActionInfo, error) {
 		return nil, err
 	}
 	return info, nil
+}
+
+// maxActionRunID is the longest action run id a list page or cursor holds.
+const maxActionRunID = 42
+
+// encodeActionListRunsBody codes an action.list_runs request: limit
+// (Defaulted u32, sent absent for 0 so the server's default applies), then
+// after (Optional [created_at_ms: i64][run: u8 length]).
+func encodeActionListRunsBody(opts *ActionListRunsOptions) []byte {
+	var w bodyWriter
+	if opts.Limit == 0 {
+		w.u8(0)
+	} else {
+		w.u8(1)
+		w.u32(opts.Limit)
+	}
+	writeActionRunCursor(&w, opts.After)
+	return w.buf
+}
+
+func writeActionRunCursor(w *bodyWriter, c *ActionRunCursor) {
+	if c == nil {
+		w.u8(0)
+		return
+	}
+	w.u8(1)
+	w.u64(uint64(c.CreatedAtMS))
+	w.bytes8([]byte(c.RunID))
+}
+
+func readActionRunCursor(r *bodyReader) *ActionRunCursor {
+	if !r.present() {
+		return nil
+	}
+	c := &ActionRunCursor{CreatedAtMS: int64(r.u64())}
+	c.RunID = string(r.bytes8())
+	if c.RunID == "" || len(c.RunID) > maxActionRunID {
+		r.bad = true
+	}
+	return c
+}
+
+// decodeActionListRunsAnswer reads action.list_runs' answer: runs (a u16
+// count, each [run: u8 length][status: u8][created_at_ms: i64]
+// [started_at_ms: optional i64][completed_at_ms: optional i64]), then the
+// cursor, present while more follow.
+func decodeActionListRunsAnswer(data []byte) (*ActionRunListResult, error) {
+	r := bodyReader{buf: data}
+	n := int(r.u16())
+	if n > MaxActionListRunsLimit {
+		r.bad = true
+		n = 0
+	}
+	page := &ActionRunListResult{Runs: make([]ActionRunEntry, 0, n)}
+	for i := 0; i < n && !r.bad; i++ {
+		e := ActionRunEntry{RunID: string(r.bytes8()), Status: RunStatus(r.u8()), CreatedAtMS: int64(r.u64())}
+		for _, f := range []**int64{&e.StartedAtMS, &e.CompletedAtMS} {
+			if r.present() {
+				v := int64(r.u64())
+				*f = &v
+			}
+		}
+		if e.Status > RunStatusTimedOut || len(e.RunID) > maxActionRunID {
+			r.bad = true
+		}
+		page.Runs = append(page.Runs, e)
+	}
+	page.Cursor = readActionRunCursor(&r)
+	if err := r.done(); err != nil {
+		return nil, err
+	}
+	return page, nil
 }

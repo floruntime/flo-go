@@ -223,23 +223,23 @@ func TestActionInfoDecodesItsCounts(t *testing.T) {
 	w.u64(5000)
 	w.u32(3)
 	w.u64(1700)
-	w.u64(12)
+	for _, n := range []uint64{12, 1, 2, 3, 4} {
+		w.u64(n)
+	}
 	w.u8(1)
+	w.u64(2)
 	w.u8(0)
-	for i := 0; i < 9; i++ {
-		if i == 4 {
-			w.u8(0)
-			continue
-		}
+	for _, ms := range []uint64{7, 8, 9} {
 		w.u8(1)
-		w.u64(uint64(i + 1))
+		w.u64(ms)
 	}
 	got, err := decodeActionInfoAnswer(w.buf)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Owner != "payments" || got.Version != 2 || got.TimeoutMS != 5000 || got.MaxAttempts != 3 || got.CreatedAtMS != 1700 ||
-		got.Ready != 12 || !got.ReadyCapped || got.TooManyRuns || *got.Running != 1 || *got.TimedOut != 4 || got.LatencyCount != nil || *got.LatencyMaxMS != 9 {
+		got.Pending != 12 || got.Running != 1 || got.Completed != 2 || got.Failed != 3 || got.TimedOut != 4 ||
+		!got.LatencySampled || got.LatencyCount != 2 || got.LatencyAvgMS != nil || *got.LatencyP50MS != 7 || *got.LatencyMaxMS != 9 {
 		t.Fatalf("decoded %+v", got)
 	}
 	for n := range w.buf {
@@ -249,6 +249,65 @@ func TestActionInfoDecodesItsCounts(t *testing.T) {
 	}
 	if !isTableOp(OpActionInfo) {
 		t.Fatal("action.info is a table op")
+	}
+}
+
+func TestActionListRunsCodesItsRequestAndAnswer(t *testing.T) {
+	if got := encodeActionListRunsBody(&ActionListRunsOptions{}); !bytes.Equal(got, []byte{0, 0}) {
+		t.Fatalf("empty request % x, want the default limit and no cursor", got)
+	}
+	got := encodeActionListRunsBody(&ActionListRunsOptions{Limit: 2, After: &ActionRunCursor{CreatedAtMS: 9, RunID: "r1"}})
+	want := []byte{1, 2, 0, 0, 0, 1, 9, 0, 0, 0, 0, 0, 0, 0, 2, 'r', '1'}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("request % x, want % x", got, want)
+	}
+
+	w := bodyWriter{}
+	w.u16(2)
+	w.bytes8([]byte("r3"))
+	w.u8(uint8(RunStatusRunning))
+	w.u64(30)
+	w.u8(1)
+	w.u64(31)
+	w.u8(0)
+	w.bytes8([]byte("r2"))
+	w.u8(uint8(RunStatusCompleted))
+	w.u64(20)
+	w.u8(1)
+	w.u64(21)
+	w.u8(1)
+	w.u64(22)
+	w.u8(1)
+	w.u64(20)
+	w.bytes8([]byte("r2"))
+	page, err := decodeActionListRunsAnswer(w.buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Runs) != 2 || page.Runs[0].RunID != "r3" || page.Runs[0].Status != RunStatusRunning || *page.Runs[0].StartedAtMS != 31 ||
+		page.Runs[0].CompletedAtMS != nil || *page.Runs[1].CompletedAtMS != 22 || page.Cursor == nil || *page.Cursor != (ActionRunCursor{20, "r2"}) {
+		t.Fatalf("decoded %+v", page)
+	}
+	for n := range w.buf {
+		if _, err := decodeActionListRunsAnswer(w.buf[:n]); !errors.Is(err, ErrIncompleteResponse) {
+			t.Fatalf("cut at %d: %v", n, err)
+		}
+	}
+	// No runs while more follow is a page, not the end.
+	page, err = decodeActionListRunsAnswer([]byte{0, 0, 1, 5, 0, 0, 0, 0, 0, 0, 0, 1, 'x'})
+	if err != nil || len(page.Runs) != 0 || page.Cursor == nil || page.Cursor.RunID != "x" {
+		t.Fatalf("an empty page with more: %+v, %v", page, err)
+	}
+	if _, err := decodeActionListRunsAnswer([]byte{1, 0, 1, 'r', 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}); !errors.Is(err, ErrIncompleteResponse) {
+		t.Fatalf("a status past timed_out: %v", err)
+	}
+	if _, err := (&ActionClient{}).ListRuns("a", &ActionListRunsOptions{Limit: MaxActionListRunsLimit + 1}); err == nil {
+		t.Fatal("a limit past 1024 is refused before sending")
+	}
+	for _, op := range []OpCode{OpActionListRuns, OpActionRunDelete, OpWorkflowRunDelete} {
+		if !isTableOp(op) {
+			t.Fatalf("0x%03x is a table op", op)
+		}
 	}
 }
 

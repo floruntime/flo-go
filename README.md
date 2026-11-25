@@ -619,6 +619,39 @@ shows as a `history_lost` or `history_missing` event. The server may hold a
 history read up to 5 s while the run's history catches up. A run the
 server doesn't hold is `flo.ErrNotFound`.
 
+### Listing and deleting runs
+
+`client.Action.ListRuns` pages an action's runs, newest first; a page can
+hold fewer than `Limit`, even none, while more follow:
+
+```go
+opts := &flo.ActionListRunsOptions{Limit: 100} // at most 1024; 0 is the server's 100
+for {
+    page, err := client.Action.ListRuns("process-image", opts)
+    if err != nil { /* ... */ }
+    for _, r := range page.Runs {
+        fmt.Println(r.RunID, r.Status, r.CreatedAtMS, r.StartedAtMS, r.CompletedAtMS)
+    }
+    if page.Cursor == nil {
+        break
+    }
+    opts.After = page.Cursor
+}
+```
+
+`client.Action.Info` counts an action's runs by status (`Pending`,
+`Running`, `Completed`, `Failed`, `TimedOut`), with latencies of its
+completed runs (`LatencyCount` of them; nil when none completed).
+`LatencySampled` says they are of its newest completed runs only.
+
+Run history is kept until you delete it. `client.Action.RunDelete(runID,
+nil)` and `client.Workflow.RunDelete(runID, nil)` delete an ended run and its
+history. A run that hasn't ended is refused (`flo.IsRunLive(err)`): an
+action run once it ends, a workflow run after `Workflow.Cancel`. A deleted
+action run's id may name a new run, and a deleted workflow run's id and
+idempotency key may start one. A run the server doesn't hold, a delete resent
+after it applied included, is `flo.ErrNotFound`.
+
 Workflow and action names over 256 bytes are refused (`flo.ErrBadRequest`)
 when the workflow is created or started, or the action registered; a step
 that calls an action named longer than that fails.

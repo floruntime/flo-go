@@ -114,6 +114,63 @@ func TestLiveWorkflowListRunsPagesEveryRunOnceNewestFirst(t *testing.T) {
 	}
 }
 
+// RunDelete refuses a live run; once cancelled it deletes it.
+func TestLiveWorkflowRunDelete(t *testing.T) {
+	c := liveClient(t)
+	liveWaitingWorkflow(t, c, "rd-wf")
+	id, err := c.Workflow.Start("rd-wf", []byte("{}"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Workflow.RunDelete(id, nil); !IsRunLive(err) {
+		t.Fatalf("delete of a live run: %v, want run_live", err)
+	}
+	if err := c.Workflow.Cancel(id, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Workflow.RunDelete(id, nil); err != nil {
+		t.Fatalf("delete of a cancelled run: %v", err)
+	}
+	if _, err := c.Workflow.Status(id, nil); !IsNotFound(err) {
+		t.Fatalf("status after delete: %v, want not found", err)
+	}
+	if err := c.Workflow.RunDelete(id, nil); !IsNotFound(err) {
+		t.Fatalf("a second delete: %v, want not found", err)
+	}
+}
+
+// A run started with an id its client chose is deleted the same way, on
+// whichever shard its workflow is, and the id may then start a new run.
+func TestLiveWorkflowRunDeleteByChosenID(t *testing.T) {
+	c := liveClient(t)
+	for _, w := range []string{"a", "b", "c", "d", "e", "f"} {
+		wf := "rdc-" + w
+		liveWaitingWorkflow(t, c, wf)
+		id := "chosen-" + w
+		if got, err := c.Workflow.Start(wf, []byte("{}"), &WorkflowStartOptions{RunID: id}); err != nil || got != id {
+			t.Fatalf("start %s: %q, %v", id, got, err)
+		}
+		if err := c.Workflow.RunDelete(id, nil); !IsRunLive(err) {
+			t.Fatalf("delete of live %s: %v, want run_live", id, err)
+		}
+		if err := c.Workflow.Cancel(id, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Workflow.RunDelete(id, nil); err != nil {
+			t.Fatalf("delete of cancelled %s: %v", id, err)
+		}
+		if _, err := c.Workflow.Status(id, nil); !IsNotFound(err) {
+			t.Fatalf("status of deleted %s: %v, want not found", id, err)
+		}
+		if err := c.Workflow.RunDelete(id, nil); !IsNotFound(err) {
+			t.Fatalf("second delete of %s: %v, want not found", id, err)
+		}
+		if again, err := c.Workflow.Start(wf, []byte("{}"), &WorkflowStartOptions{RunID: id}); err != nil || again != id {
+			t.Fatalf("a new run of deleted %s: %q, %v", id, again, err)
+		}
+	}
+}
+
 // A run started with a chosen id is found by it, and a start after it of the
 // same id on another workflow is refused (two sent at once can both run).
 func TestLiveWorkflowRunIDChosenByTheClient(t *testing.T) {

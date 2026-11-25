@@ -175,11 +175,100 @@ func TestLiveActionInfoCountsRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Owner != "billing" || info.Version != 1 || info.TimeoutMS != 5000 || info.MaxAttempts != 3 || info.Ready != 2 || info.ReadyCapped {
+	if info.Owner != "billing" || info.Version != 1 || info.TimeoutMS != 5000 || info.MaxAttempts != 3 || info.Pending != 2 || info.Running != 0 ||
+		info.Completed != 0 || info.LatencyCount != 0 || info.LatencyAvgMS != nil {
 		t.Fatalf("info %+v", info)
 	}
 	if _, err := c.Action.Info("nope", nil); !IsNotFound(err) {
 		t.Fatalf("info of an unknown action: %v, want not found", err)
+	}
+}
+
+// ListRuns pages an action's runs newest first, each once; RunDelete
+// refuses a live run and deletes an ended one, after which it is gone.
+func TestLiveActionListRunsAndRunDelete(t *testing.T) {
+	c := liveClient(t)
+	if err := c.Action.Register("lrd", ActionTypeUser, nil); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for range [5]struct{}{} {
+		run, err := c.Action.Invoke("lrd", nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, run.RunID)
+	}
+	block := uint32(5000)
+	wc := c.workerClient("w-lrd")
+	task, err := wc.Await([]string{"lrd"}, &WorkerAwaitOptions{BlockMS: &block})
+	if err != nil || task == nil {
+		t.Fatalf("await: %+v, %v", task, err)
+	}
+	if err := wc.Complete(task.Delivery, []byte("ok"), nil); err != nil {
+		t.Fatal(err)
+	}
+	done := task.RunID
+
+	var got []ActionRunEntry
+	opts := &ActionListRunsOptions{Limit: 2}
+	for pages := 0; ; pages++ {
+		if pages > 10 {
+			t.Fatal("ListRuns never ended")
+		}
+		page, err := c.Action.ListRuns("lrd", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, page.Runs...)
+		if page.Cursor == nil {
+			break
+		}
+		opts.After = page.Cursor
+	}
+	if len(got) != len(ids) {
+		t.Fatalf("listed %d runs, want %d: %+v", len(got), len(ids), got)
+	}
+	seen := map[string]bool{}
+	for i, e := range got {
+		if seen[e.RunID] {
+			t.Fatalf("run %s listed twice", e.RunID)
+		}
+		seen[e.RunID] = true
+		if i > 0 && e.CreatedAtMS > got[i-1].CreatedAtMS {
+			t.Fatalf("not newest first: %+v", got)
+		}
+		want := RunStatusPending
+		if e.RunID == done {
+			want = RunStatusCompleted
+		}
+		if e.Status != want || (e.RunID == done) != (e.CompletedAtMS != nil) {
+			t.Fatalf("run %s: %+v, want status %d", e.RunID, e, want)
+		}
+	}
+
+	live := ids[0]
+	if live == done {
+		live = ids[1]
+	}
+	if err := c.Action.RunDelete(live, nil); !IsRunLive(err) || !IsBadRequest(err) {
+		t.Fatalf("delete of a pending run: %v, want run_live", err)
+	}
+	if err := c.Action.RunDelete(done, nil); err != nil {
+		t.Fatalf("delete of an ended run: %v", err)
+	}
+	if _, err := c.Action.Status(done, nil); !IsNotFound(err) {
+		t.Fatalf("status after delete: %v, want not found", err)
+	}
+	if err := c.Action.RunDelete(done, nil); !IsNotFound(err) {
+		t.Fatalf("a second delete: %v, want not found", err)
+	}
+	info, err := c.Action.Info("lrd", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Completed != 0 || info.Pending != uint64(len(ids)-1) {
+		t.Fatalf("info after delete %+v, want %d pending and none completed", info, len(ids)-1)
 	}
 }
 
