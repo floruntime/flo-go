@@ -157,8 +157,11 @@ func (a *ActionClient) RunDelete(runID string, opts *ActionStatusOptions) error 
 	if opts == nil {
 		opts = &ActionStatusOptions{}
 	}
-	_, err := a.client.sendAndCheck(OpActionRunDelete, a.client.getNamespace(opts.Namespace), []byte(runID), nil, nil, false)
-	return err
+	resp, err := a.client.sendAndCheck(OpActionRunDelete, a.client.getNamespace(opts.Namespace), []byte(runID), nil, nil, false)
+	if err != nil {
+		return err
+	}
+	return decodeEmptyAnswer(resp.Data)
 }
 
 // List returns one page of the namespace's actions. Pass the result's

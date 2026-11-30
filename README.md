@@ -640,9 +640,10 @@ for {
 ```
 
 `client.Action.Info` counts an action's runs by status (`Pending`,
-`Running`, `Completed`, `Failed`, `TimedOut`), with latencies of its
-completed runs (`LatencyCount` of them; nil when none completed).
-`LatencySampled` says they are of its newest completed runs only.
+`Running`, `Completed`, `Failed`, `TimedOut`), with latencies of the
+worker-completed runs among its newest 10,000 runs (`LatencyCount` of
+them; nil while `LatencyCount` is 0). `LatencySampled` says older runs
+weren't read.
 
 Run history is kept until you delete it. `client.Action.RunDelete(runID,
 nil)` and `client.Workflow.RunDelete(runID, nil)` delete an ended run and its

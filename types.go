@@ -1394,9 +1394,9 @@ type ActionInfo struct {
 	Completed uint64
 	Failed    uint64
 	TimedOut  uint64
-	// The latencies are of completed runs, LatencyCount of them; nil when
-	// none completed. LatencySampled says they are of the newest completed
-	// runs only, not every one.
+	// The latencies are of the worker-completed runs among the action's
+	// newest 10,000 runs, LatencyCount of them; nil while LatencyCount is 0.
+	// LatencySampled says older runs weren't read.
 	LatencySampled bool
 	LatencyCount   uint64
 	LatencyAvgMS   *uint64

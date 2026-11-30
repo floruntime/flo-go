@@ -325,8 +325,11 @@ func (w *WorkflowClient) RunDelete(runID string, opts *WorkflowCancelOptions) er
 	if opts == nil {
 		opts = &WorkflowCancelOptions{}
 	}
-	_, err := w.client.sendAndCheck(OpWorkflowRunDelete, w.client.getNamespace(opts.Namespace), []byte(runID), nil, nil, false)
-	return err
+	resp, err := w.client.sendAndCheck(OpWorkflowRunDelete, w.client.getNamespace(opts.Namespace), []byte(runID), nil, nil, false)
+	if err != nil {
+		return err
+	}
+	return decodeEmptyAnswer(resp.Data)
 }
 
 // History returns one page of a run's history, oldest first unless
