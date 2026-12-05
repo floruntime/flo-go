@@ -345,6 +345,14 @@ func IsShardHalted(err error) bool {
 	return errors.As(err, &se) && se.Reason == ReasonShardHalted
 }
 
+// IsRunLive reports a run delete refused because the run hasn't ended
+// (ReasonRunLive): delete an action run once it ends, cancel a workflow
+// run first.
+func IsRunLive(err error) bool {
+	var se *ServerError
+	return errors.As(err, &se) && se.Reason == ReasonRunLive
+}
+
 // IsInternal returns true if the error is an internal server error. Not
 // retryable: the server also uses it for a write that committed but wasn't
 // applied, so resending it could apply it twice.

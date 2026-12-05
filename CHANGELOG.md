@@ -7,15 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-The server's op table hash is now `0xaaef4dfa38d45632`, the hash of flo `0bc90b34`; this SDK and older servers refuse each other.
+The server's op table hash is now `0x3d5d24f04b93fe12`, the hash of flo `bf2204b2` (v0.1.0-dev.24); this SDK and older servers refuse each other.
 
 ### Breaking
 
 - `Workflow.History` returns a `*RunHistoryPage` instead of raw bytes and takes `*RunHistoryOptions` (`Limit`, `Cursor`, `NewestFirst`; each left out is the server's default) in place of `WorkflowHistoryOptions`. A page holds `Events` (`Type`, `Detail`, `Extra`, `TimestampMS`), `HasMore` and `Cursor`, nil on the last page; `Limit` 0 is the server's 100, and a page holds at most `MaxRunHistoryLimit` (1000) events. It is sent as a table op; the server refuses the old request.
+- `ActionInfo` follows the server's new answer: plain counts `Pending`, `Running`, `Completed`, `Failed` and `TimedOut`, every run counted; `LatencyCount` is a plain count, and `LatencySampled` says the latencies are of the newest completed runs only. `Ready`, `ReadyCapped` and `TooManyRuns` are gone.
 - `ReasonTooManyActions` (33), `ReasonTooManyWorkflowDefinitions` (34) and `ReasonTooManyWorkflowRuns` (35) are gone; no other reason renumbers. An action registration past the node's memory is refused `limit` with `ReasonMemoryBudget`, like any other write.
 
 ### Added
 
+- `Action.ListRuns`: a page of an action's runs, newest first (`RunID`, `Status`, `CreatedAtMS`, `StartedAtMS`, `CompletedAtMS`), at most `MaxActionListRunsLimit` (1024) a page; pass the page's `Cursor` as the next `After`. A page can hold none while more follow.
+- `Action.RunDelete` and `Workflow.RunDelete`: delete an ended run and its history. A run that hasn't ended is refused with `ReasonRunLive` (39), which `IsRunLive` reports; a run the server doesn't hold is `ErrNotFound`.
+- A workflow `ListRuns` page can hold no runs while `HasMore` is set: keep reading until it isn't.
 - `Action.History`: a page of an action run's history (its invoke, deliveries, failures and result), the same page as `Workflow.History`. `Extra` is the outcome its worker named on `action_settled`, and `"truncated"` on a delivery, retried failure or hand-back whose `Detail` is only the first 256 bytes. A history read may be held up to 5 s while the run's history catches up; gaps show as `history_lost` or `history_missing` events.
 - `ActionRunStatus.OutputTruncated` and `ErrorTruncated`: `Output` and `ErrorMessage` are now their first 256 bytes, and the flags say more were cut. The whole output is the run's `action_settled` history event.
 - `WorkflowStatusResult.OutputTruncated`: an ended run's `Output` is its first 256 bytes, the whole is its `workflow_output` history event; its `Input` is empty. The status decoder now refuses bytes past the answer.

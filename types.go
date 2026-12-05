@@ -33,7 +33,7 @@ const (
 	// the request, and its answers carry its own hash, which this client
 	// refuses. CI's live tests run against the flo commit in
 	// .github/flo-ref.env: change both in one commit.
-	TableHash uint64 = 0xaaef4dfa38d45632
+	TableHash uint64 = 0x3d5d24f04b93fe12
 
 	// Size limits (for client-side validation)
 	MaxNamespaceSize = 255
@@ -146,18 +146,19 @@ const (
 	OpTSInfo      OpCode = 0x1A7
 
 	// ── Actions (0x300 – 0x31F) ──
-	OpActionRegister OpCode = 0x300
-	OpActionInvoke   OpCode = 0x301
-	OpActionStatus   OpCode = 0x302
-	OpActionList     OpCode = 0x303
-	OpActionListRuns OpCode = 0x304
-	OpActionDelete   OpCode = 0x305
-	OpActionAwait    OpCode = 0x30A
-	OpActionComplete OpCode = 0x30B
-	OpActionFail     OpCode = 0x30C
-	OpActionTouch    OpCode = 0x30D
-	OpActionInfo     OpCode = 0x30F
-	OpActionHistory  OpCode = 0x310
+	OpActionRegister  OpCode = 0x300
+	OpActionInvoke    OpCode = 0x301
+	OpActionStatus    OpCode = 0x302
+	OpActionList      OpCode = 0x303
+	OpActionListRuns  OpCode = 0x304
+	OpActionDelete    OpCode = 0x305
+	OpActionAwait     OpCode = 0x30A
+	OpActionComplete  OpCode = 0x30B
+	OpActionFail      OpCode = 0x30C
+	OpActionTouch     OpCode = 0x30D
+	OpActionInfo      OpCode = 0x30F
+	OpActionHistory   OpCode = 0x310
+	OpActionRunDelete OpCode = 0x311
 
 	// ── Workers (0x320 – 0x33F) ──
 	OpWorkerRegister   OpCode = 0x320
@@ -179,6 +180,7 @@ const (
 	OpWorkflowDisable         OpCode = 0x348
 	OpWorkflowEnable          OpCode = 0x349
 	OpWorkflowListDefinitions OpCode = 0x34A
+	OpWorkflowRunDelete       OpCode = 0x34B
 
 	// ── Processing (0x360 – 0x37F) ──
 	OpProcessingSubmit OpCode = 0x360
@@ -1385,23 +1387,22 @@ type ActionInfo struct {
 	TimeoutMS   uint64
 	MaxAttempts uint32
 	CreatedAtMS int64
-	// Ready counts the runs waiting for a worker, up to 100,000;
-	// ReadyCapped says more wait than were counted.
-	Ready       uint64
-	ReadyCapped bool
-	// TooManyRuns says the action's shard holds too many of the namespace's
-	// runs to count them: the counts and latencies below are nil.
-	TooManyRuns bool
-	Running     *uint64
-	Completed   *uint64
-	Failed      *uint64
-	TimedOut    *uint64
-	// The latencies are of the completed runs measured, LatencyCount of them.
-	LatencyCount *uint64
-	LatencyAvgMS *uint64
-	LatencyP50MS *uint64
-	LatencyP95MS *uint64
-	LatencyMaxMS *uint64
+	// Pending counts the runs waiting for a worker, Running those a worker
+	// holds; Completed, Failed and TimedOut the runs that ended so.
+	Pending   uint64
+	Running   uint64
+	Completed uint64
+	Failed    uint64
+	TimedOut  uint64
+	// The latencies are of the worker-completed runs among the action's
+	// newest 10,000 runs, LatencyCount of them; nil while LatencyCount is 0.
+	// LatencySampled says older runs weren't read.
+	LatencySampled bool
+	LatencyCount   uint64
+	LatencyAvgMS   *uint64
+	LatencyP50MS   *uint64
+	LatencyP95MS   *uint64
+	LatencyMaxMS   *uint64
 }
 
 // WorkerRegisterOptions contains options for registering a worker in the worker registry.
@@ -1668,6 +1669,45 @@ type RunHistoryEvent struct {
 	TimestampMS int64
 }
 
+// ActionListRunsOptions contains options for Action.ListRuns.
+type ActionListRunsOptions struct {
+	Namespace string
+	// Limit is the most runs on the page; 0 lets the server choose (100).
+	// At most MaxActionListRunsLimit.
+	Limit uint32
+	// After is the previous page's Cursor; nil reads the first page.
+	After *ActionRunCursor
+}
+
+// MaxActionListRunsLimit is the most runs one Action.ListRuns page holds.
+const MaxActionListRunsLimit = 1024
+
+// ActionRunCursor names the run a page of action runs ended at.
+type ActionRunCursor struct {
+	CreatedAtMS int64
+	RunID       string
+}
+
+// ActionRunEntry is one run in an Action.ListRuns page.
+type ActionRunEntry struct {
+	RunID       string
+	Status      RunStatus
+	CreatedAtMS int64
+	// StartedAtMS is when a worker first took it; nil before that.
+	StartedAtMS *int64
+	// CompletedAtMS is when it ended; nil while it runs.
+	CompletedAtMS *int64
+}
+
+// ActionRunListResult is one page of an action's runs, newest first. A
+// page can hold fewer than Limit, even none, while Cursor is set: keep
+// reading until it is nil.
+type ActionRunListResult struct {
+	Runs []ActionRunEntry
+	// Cursor is where the next page starts; nil on the last page.
+	Cursor *ActionRunCursor
+}
+
 // WorkflowListRunsOptions contains options for listing workflow runs.
 type WorkflowListRunsOptions struct {
 	Namespace string
@@ -1692,7 +1732,8 @@ type WorkflowRunEntry struct {
 }
 
 // WorkflowRunListResult is one page of runs, newest first. A page can hold
-// fewer than Limit while HasMore is set: keep reading until HasMore is false.
+// fewer than Limit, even none, while HasMore is set: keep reading until
+// HasMore is false.
 type WorkflowRunListResult struct {
 	Runs []*WorkflowRunEntry
 	// HasMore says another page follows; Cursor reads it.
@@ -1926,6 +1967,10 @@ const (
 	// the request, so it never runs on any node. The message names the
 	// repair's entry and the message's seq.
 	ReasonSkippedByRepair Reason = 38
+	// ReasonRunLive (with StatusBadRequest): a run delete named a run that
+	// hasn't ended (IsRunLive). Delete an action run once it ends; cancel a
+	// workflow run first.
+	ReasonRunLive Reason = 39
 )
 
 var reasonNames = map[Reason]string{
@@ -1941,7 +1986,7 @@ var reasonNames = map[Reason]string{
 	ReasonStaleReport: "stale_report", ReasonWorkerUnhealthy: "worker_unhealthy", ReasonWorkerDraining: "worker_draining",
 	ReasonShardHalted: "shard_halted", ReasonAdminOnly: "admin_only", ReasonJobRunning: "job_running",
 	ReasonMemoryBudget: "memory_budget", ReasonQueueFull: "queue_full", ReasonGroupHeldFull: "group_held_full",
-	ReasonSkippedByRepair: "skipped_by_repair",
+	ReasonSkippedByRepair: "skipped_by_repair", ReasonRunLive: "run_live",
 }
 
 // Known reports whether this SDK knows the reason. A newer server's reason
