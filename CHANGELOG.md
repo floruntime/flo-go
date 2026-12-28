@@ -5,9 +5,34 @@ All notable changes to the Flo Go SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0-dev.27] - 2026-12-27
 
-The server's op table hash is now `0x3d5d24f04b93fe12`, the hash of flo `bf2204b2` (v0.1.0-dev.24); this SDK and older servers refuse each other.
+Works with flo v0.1.0-dev.25.
+
+- Clients from before this release don't work with flo v0.1.0-dev.25, nor this
+  one with an older server: upgrade the server and the SDK together.
+- New reasons: `ReasonHistoryQuota` (40), `ReasonStartRate` (41),
+  `ReasonMemoryShare` (42), `ReasonConnectionsPerAddress` (43), `ReasonUnsaved`
+  (44), `ReasonEarlierWrite` (45), `ReasonStartsBusy` (46), `ReasonNoKey` (47),
+  `ReasonBadKey` (48), `ReasonKeyNotVisible` (49), `ReasonKeysBehind` (50) and
+  `ReasonRoleTooLow` (51).
+- `WithAPIKey` sets the key the client presents when it connects; without it
+  the client uses `FLO_API_KEY`. `Connect` and `Reconnect` wait until the server
+  has judged the key: a refused key fails them at once (`IsUnauthorized`), and
+  one the server doesn't know yet is asked about for up to 5 seconds. A key goes only to a loopback address unless
+  `WithTrustedNetwork` or `FLO_PLAINTEXT_CLIENTS=trusted-network` says the
+  network is trusted. New errors: `ErrInvalidAPIKey`, `ErrKeyOffLoopback`, and
+  `ErrForbidden` for a role that is too low (`StatusForbidden`, 16).
+- A worker stops, and `Start` returns the error, when its polls are refused for
+  the key, its role or its namespace. Before, it kept asking.
+- The client sends a request refused by the start rate (41), a busy shard (46)
+  or a server still reading its keys (50) again for up to 5 seconds, or its
+  timeout if shorter, then returns the refusal. Every other `limit` comes
+  straight back.
+- A connection the server won't take (`ReasonConnectionsPerAddress`) returns
+  the server's error from the first call, also when sending it fails.
+
+The server's op table hash is now `0xc84007e59c007f95`, the hash of flo v0.1.0-dev.25; this SDK and older servers refuse each other.
 
 ### Breaking
 

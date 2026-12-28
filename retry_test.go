@@ -3,6 +3,7 @@ package flo
 import (
 	"encoding/binary"
 	"errors"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -216,5 +217,115 @@ func TestHaltedShardRefusalsAreSentOnce(t *testing.T) {
 	}
 	if IsOutcomePending(&ServerError{Status: StatusUnavailable, Reason: ReasonShardHalted}) {
 		t.Error("an unavailable refusal reads as outcome pending")
+	}
+}
+
+func limitFrame(id uint64, reason Reason) []byte {
+	return statusFrame(id, StatusLimit, refusalBody(reason, RanNo, "at a limit"))
+}
+
+// soonPasses are the refusals waited out by time, not by tries.
+var soonPasses = []struct {
+	status StatusCode
+	reason Reason
+}{{StatusLimit, ReasonStartRate}, {StatusLimit, ReasonStartsBusy}, {StatusUnavailable, ReasonKeysBehind}}
+
+func TestWhatPassesInMomentsIsRetriedForATime(t *testing.T) {
+	const tries = 20 // far more than MaxAttempts
+	for _, r := range soonPasses {
+		var s scripted
+		addr := s.serve(t, func(n int, id uint64) []byte {
+			if n < tries {
+				return statusFrame(id, r.status, refusalBody(r.reason, RanNo, "soon"))
+			}
+			return fakeReply(id, "v")
+		})
+		if _, err := connectTo(t, addr, fastRetry).KV.Get("k", nil); err != nil {
+			t.Errorf("%s: %v", r.reason, err)
+		}
+		if n := len(s.seen()); n != tries+1 {
+			t.Errorf("%s: sent %d times, want %d", r.reason, n, tries+1)
+		}
+	}
+}
+
+func TestWhatDoesntPassInTimeIsReturned(t *testing.T) {
+	refuse := func(reason Reason, status StatusCode) func(int, uint64) []byte {
+		return func(_ int, id uint64) []byte { return statusFrame(id, status, refusalBody(reason, RanNo, "soon")) }
+	}
+	for _, r := range soonPasses {
+		for _, byTimeout := range []bool{false, true} {
+			var s scripted
+			addr := s.serve(t, refuse(r.reason, r.status))
+			c := NewClient(addr, WithTimeout(100*time.Millisecond), WithRetry(fastRetry))
+			if !byTimeout {
+				shorten(t, 100*time.Millisecond)
+				c = NewClient(addr, WithTimeout(time.Minute), WithRetry(fastRetry))
+			} else {
+				shorten(t, time.Minute)
+			}
+			if err := c.Connect(); err != nil {
+				t.Fatal(err)
+			}
+			began := time.Now()
+			_, err := c.KV.Get("k", nil)
+			took := time.Since(began)
+			c.Close()
+			var se *ServerError
+			if !errors.As(err, &se) || se.Status != r.status || se.Reason != r.reason {
+				t.Errorf("%s, by timeout %v: got %v, want the refusal", r.reason, byTimeout, err)
+			}
+			if took < 90*time.Millisecond || took > 20*time.Second {
+				t.Errorf("%s, by timeout %v: gave up after %v, want about 100 ms", r.reason, byTimeout, took)
+			}
+		}
+	}
+	// Retrying turned off is off for these too.
+	var s scripted
+	addr := s.serve(t, refuse(ReasonStartRate, StatusLimit))
+	if _, err := connectTo(t, addr, RetryPolicy{MaxAttempts: 1}).KV.Get("k", nil); !IsLimit(err) || len(s.seen()) != 1 {
+		t.Errorf("retries off: %v after %d requests", err, len(s.seen()))
+	}
+}
+
+func TestOtherLimitsAreSentOnce(t *testing.T) {
+	for _, reason := range []Reason{ReasonMemoryBudget, ReasonHistoryQuota, ReasonMemoryShare} {
+		var s scripted
+		addr := s.serve(t, func(_ int, id uint64) []byte { return limitFrame(id, reason) })
+		c := connectTo(t, addr, fastRetry)
+		if _, err := c.KV.Get("k", nil); !IsLimit(err) {
+			t.Fatalf("%s: got %v, want a limit", reason, err)
+		}
+		if n := len(s.seen()); n != 1 {
+			t.Fatalf("%s: sent %d times, want once", reason, n)
+		}
+	}
+}
+
+// A server that won't take a connection says why at once, with id 0, and
+// closes it.
+func TestARefusedConnectionSaysWhy(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		if conn, err := ln.Accept(); err == nil {
+			conn.Write(limitFrame(0, ReasonConnectionsPerAddress))
+			conn.Close()
+		}
+	}()
+	c := connectTo(t, ln.Addr().String(), fastRetry)
+	<-closed
+	_, err = c.KV.Get("k", nil)
+	var se *ServerError
+	if !errors.As(err, &se) || !IsLimit(err) || se.Reason != ReasonConnectionsPerAddress {
+		t.Fatalf("got %v, want the connections_per_address limit", err)
+	}
+	if c.IsConnected() {
+		t.Error("still connected after the refusal")
 	}
 }

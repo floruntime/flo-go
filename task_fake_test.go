@@ -51,6 +51,8 @@ var groupReportBody1 = []byte{1, 0, 0, 0, 0, 0, 0, 0}
 
 func okBody(op OpCode) []byte {
 	switch op {
+	case OpSystemAuth:
+		return keyStateBody(keyOK)
 	case OpActionAwait:
 		return noTask
 	case OpActionTouch:
@@ -64,6 +66,10 @@ func okBody(op OpCode) []byte {
 	}
 	return nil
 }
+
+// keyStateBody is system.auth's answer: the key's state, no principal, and
+// that a key is needed.
+func keyStateBody(state byte) []byte { return []byte{state, 0, 1} }
 
 // deliveryFields is how a report from worker names testTask's delivery:
 // action, worker, deliveries, term, index.

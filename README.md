@@ -63,6 +63,7 @@ client := flo.NewClient("localhost:9000",
     flo.WithNamespace("default"),    // Default namespace for operations
     flo.WithTimeout(5 * time.Second), // Connection/operation timeout
     flo.WithDebug(true),              // Enable debug logging
+    flo.WithAPIKey(key),              // Key to present (default: FLO_API_KEY)
     flo.WithRetry(flo.DefaultRetryPolicy), // Retries of refused, not-run requests (the default)
 )
 
@@ -75,6 +76,41 @@ client.Close()
 // Check connection status
 if client.IsConnected() { ... }
 ```
+
+### Keys
+
+A server that asks for keys refuses a client without one. Make a key with
+`flo auth key create` on the server, and give it to the client:
+
+```go
+client := flo.NewClient("localhost:9000", flo.WithAPIKey(key))
+```
+
+Without `WithAPIKey` the client uses `FLO_API_KEY`, if set. Text that isn't a
+key fails `Connect` with `flo.ErrInvalidAPIKey`. The client's workers present
+the same key.
+
+`Connect` waits until the server has judged the key. One it refuses fails
+`Connect` and `Reconnect` at once with `flo.IsUnauthorized`. One it doesn't
+know yet is asked about for up to 5 seconds, then fails with
+`flo.IsUnavailable`: connecting again may work.
+
+The connection isn't encrypted, so the client sends a key only to a loopback
+address. To reach a server on another host, use a tunnel that ends on the
+client's machine. If only trusted hosts can reach the network between them, use
+`flo.WithTrustedNetwork()` or set `FLO_PLAINTEXT_CLIENTS=trusted-network`.
+Otherwise `Connect` fails with `flo.ErrKeyOffLoopback`, and nothing is sent.
+
+A request refused for its key (`flo.IsUnauthorized`), its role
+(`flo.IsForbidden`) or its namespace (`flo.IsNoNamespace`) is never sent again,
+and a worker that gets one stops: `Start` returns the error.
+
+### Order of requests
+
+A request sees every write that the same connection sent before it to the same
+name on the same shard. No order is promised between different names, shards or
+connections: where it matters, wait for the first answer before sending the next
+request.
 
 ### KV Operations
 
@@ -110,18 +146,18 @@ value, err := client.KV.Get("key", &flo.GetOptions{
 #### Put
 
 ```go
-// Simple put
-err := client.KV.Put("key", []byte("value"), nil)
+// Simple put; the answer carries the new version
+res, err := client.KV.Put("key", []byte("value"), nil)
 
 // Put with TTL (expires in 1 hour)
 ttl := uint64(3_600_000) // milliseconds
-err := client.KV.Put("key", []byte("value"), &flo.PutOptions{
+res, err = client.KV.Put("key", []byte("value"), &flo.PutOptions{
     TTLMs: &ttl,
 })
 
 // Put with CAS (optimistic locking)
 version := uint64(1)
-err := client.KV.Put("key", []byte("new-value"), &flo.PutOptions{
+res, err = client.KV.Put("key", []byte("new-value"), &flo.PutOptions{
     CASVersion: &version,
 })
 if flo.IsConflict(err) {
@@ -129,12 +165,12 @@ if flo.IsConflict(err) {
 }
 
 // Put only if key doesn't exist
-err := client.KV.Put("key", []byte("value"), &flo.PutOptions{
+res, err = client.KV.Put("key", []byte("value"), &flo.PutOptions{
     Condition: flo.ConditionIfAbsent,
 })
 
 // Put only if key exists
-err := client.KV.Put("key", []byte("value"), &flo.PutOptions{
+res, err = client.KV.Put("key", []byte("value"), &flo.PutOptions{
     Condition: flo.ConditionIfPresent,
 })
 ```
@@ -672,7 +708,12 @@ if err != nil {
     } else if flo.IsBadRequest(err) {
         // Invalid request parameters
     } else if flo.IsUnauthorized(err) {
-        // Authentication failed
+        // The server asks for a key and the client has none, or its key
+        // doesn't work there
+    } else if flo.IsForbidden(err) {
+        // The key's role on the namespace is too low for this request
+    } else if flo.IsNoNamespace(err) {
+        // The namespace doesn't exist, or the key has no role on it
     } else if flo.IsQueueFull(err) {
         // The queue (or the shard's queues and groups) is at its caps, and
         // the client's retries ran out: it drains as messages are acked,
@@ -691,11 +732,11 @@ if err != nil {
         // retries ran out (the message says whether an operator must act
         // first); flo.IsShardHalted(err) when the shard halted
     } else if flo.IsLimit(err) {
-        // The node is at a limit built into the server (the reason says
-        // which: its memory budget, which an action registration spends
-        // like any other write). No setting raises it: retrying won't
-        // clear it until something is deleted or the node is given more
-        // memory; nothing retries it
+        // The node, shard or namespace is at a limit (the reason says
+        // which). Retrying won't clear it until something is deleted or
+        // the operator raises it. Only flo.ReasonStartRate and
+        // flo.ReasonStartsBusy pass by themselves, and the client's
+        // retries of them ran out
     } else if flo.IsInternal(err) {
         // Internal server error
     }
@@ -728,10 +769,12 @@ A full queue (`flo.ErrQueueFull`) is `overloaded`, ran no, and drains as
 messages are acked, so the client retries it as above; `flo.ErrGroupHeldFull`
 is not retried, since resending the read can't clear it.
 
-A `limit` refusal (`flo.ErrLimit`) is never retried, by the client or a
-worker: it is terminal in that retrying won't clear it until something is
-deleted or the node is given more memory (the limits are built into the
-server, not settings), though it needn't last. Start fails with the limit error; a limit hit while running is
+A `limit` refusal (`flo.ErrLimit`) comes straight back: retrying won't clear
+it until something is deleted or the operator raises the limit. The exceptions
+are reasons `start_rate`, a run started faster than the start rate allows, and
+`starts_busy`, a shard starting runs as fast as it may: they pass in moments,
+so the client retries them as above and returns the refusal if the last try
+gets it too. A worker's Start fails with the limit error; a limit hit while running is
 logged and backed off: once per reason, polling again with a backoff of up
 to 30 s.
 

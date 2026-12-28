@@ -129,6 +129,7 @@ func (c *Client) NewActionWorker(opts ActionWorkerOptions) (*ActionWorker, error
 		WithTimeout(opts.ActionTimeout),
 		WithDebug(c.debug),
 		WithRetry(c.retry),
+		withKeyOf(c),
 	)
 
 	if err := workerClient.Connect(); err != nil {
@@ -145,6 +146,7 @@ func (c *Client) NewActionWorker(opts ActionWorkerOptions) (*ActionWorker, error
 		WithTimeout(c.timeout),
 		WithDebug(c.debug),
 		WithRetry(c.retry),
+		withKeyOf(c),
 	)
 
 	if err := resultClient.Connect(); err != nil {
@@ -208,6 +210,9 @@ func (w *ActionWorker) MustRegisterAction(actionName string, handler ActionHandl
 // halted shard, and an overloaded or unavailable refusal that didn't run,
 // with a backoff; any other refusal fails Start with that error. Start fails
 // with the limit error; a limit hit while running is logged and backed off.
+// A poll refused for the client's key or its role, or for a namespace the
+// key can't see, ends Start with that error (IsUnauthorized, IsForbidden,
+// IsNoNamespace).
 func (w *ActionWorker) Start(ctx context.Context) error {
 	w.runMu.Lock()
 	w.ctx, w.cancel = context.WithCancel(ctx)
@@ -366,6 +371,9 @@ func (w *ActionWorker) Start(ctx context.Context) error {
 						if pollCtx.Err() != nil {
 							continue // a stop or drain; the loop top handles it
 						}
+						if notForThisKey(reconErr) {
+							return w.stopFor(reconErr)
+						}
 						w.logger.Printf("Reconnect failed: %v, retrying...", reconErr)
 						continue
 					}
@@ -393,12 +401,10 @@ func (w *ActionWorker) Start(ctx context.Context) error {
 					if waitIfHalted(pollCtx, w.logger, "await", err, &halted) || limited.wait(pollCtx, w.logger, "await", err) {
 						continue
 					}
-					if IsOutcomePending(err) {
-						// Polling again would resend it; the worker stops.
-						w.logger.Printf("Error: await committed but not applied, stopping: %v", err)
-						w.cancel()
-						w.wg.Wait()
-						return err
+					if IsOutcomePending(err) || notForThisKey(err) {
+						// Polling again would resend a commit, or get the
+						// same refusal.
+						return w.stopFor(err)
 					}
 					d := failed.next()
 					w.logger.Printf("Await error: %v, retrying in %v...", err, d)
@@ -430,6 +436,15 @@ func (w *ActionWorker) Start(ctx context.Context) error {
 			}(task)
 		}
 	}
+}
+
+// stopFor ends a run on an error no other poll can clear, once the running
+// handlers return.
+func (w *ActionWorker) stopFor(err error) error {
+	w.logger.Printf("Error: the worker can't take work, stopping: %v", err)
+	w.cancel()
+	w.wg.Wait()
+	return err
 }
 
 // Drain stops taking new tasks and lets running ones finish, then Start

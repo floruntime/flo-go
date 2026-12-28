@@ -19,8 +19,8 @@ lifecycle through the Go SDK.
 ### Against a local Flo server
 
 ```bash
-# Terminal 1 — start Flo
-flo server start --port 4453
+# Terminal 1 — start Flo; --dev asks clients for no key
+flo server start --dev --port 4453
 
 # Terminal 2 — run tests
 cd sdks/go

@@ -288,7 +288,7 @@ func parseWorkflowStatus(data []byte) (*WorkflowStatusResult, error) {
 // Signal sends a signal to a running workflow. Each signal ends one wait: a
 // wait takes the oldest signal of its type the run holds. The run keeps
 // signals no wait has taken (at most 64; one more is refused) until a wait
-// takes them or the run ends.
+// takes them or the run ends. A signal's type is at most 256 bytes.
 func (w *WorkflowClient) Signal(runID string, signalName string, data []byte, opts *WorkflowSignalOptions) error {
 	if opts == nil {
 		opts = &WorkflowSignalOptions{}

@@ -86,6 +86,11 @@ jobs:
           cd "$RUNNER_TEMP"
           chmod +x flo-bin/flo
           echo "FLO_BINARY=$RUNNER_TEMP/flo-bin/flo" >> "$GITHUB_ENV"
+          # The first admin's key on both servers, and the live tests' own.
+          FLO_ADMIN_KEY=$(./flo-bin/flo auth key generate)
+          echo "::add-mask::$FLO_ADMIN_KEY"
+          echo "FLO_LIVE_API_KEY=$FLO_ADMIN_KEY" >> "$GITHUB_ENV"
+          export FLO_ADMIN_KEY
           mkdir -p flo-data
           ./flo-bin/flo server start --port 4453 --shards 12 --data-dir "$RUNNER_TEMP/flo-data" > flo-server.log 2>&1 &
           for _ in $(seq 1 50); do
@@ -100,12 +105,24 @@ jobs:
           cd "$RUNNER_TEMP"
           printf '[workers]\nheartbeat_timeout_ms = 1000\nremove_after_ms = 1000\n' > flo-expiry.toml
           mkdir -p flo-expiry-data
+          export FLO_ADMIN_KEY=$FLO_LIVE_API_KEY
           ./flo-bin/flo server start --port 4463 --data-dir "$RUNNER_TEMP/flo-expiry-data" --config "$RUNNER_TEMP/flo-expiry.toml" > flo-expiry.log 2>&1 &
           for _ in $(seq 1 50); do
             if (exec 3<>/dev/tcp/127.0.0.1/4463) 2>/dev/null; then exit 0; fi
             sleep 0.2
           done
           echo "fast-expiry flo server did not start"; cat flo-expiry.log; exit 1
+      # The server's operator makes them: a client with a key may make only 32
+      # itself, fewer than there are tests.
+      - name: Make the live tests' namespaces
+        run: |
+          cd "$RUNNER_TEMP"
+          made=
+          for i in $(seq 1 120); do
+            ./flo-bin/flo ns create "live-$i" --data-dir "$RUNNER_TEMP/flo-data" > /dev/null
+            made=$made,live-$i
+          done
+          echo "FLO_LIVE_NAMESPACES=${made#,}" >> "$GITHUB_ENV"
       - name: go test
         # CI=1 turns a missing server into a failure, not a skip.
         env:

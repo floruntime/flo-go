@@ -140,8 +140,8 @@ func TestRequestsCarryTheTableHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if data[22] != 3 || binary.LittleEndian.Uint64(data[24:32]) != 0x3d5d24f04b93fe12 {
-		t.Fatalf("header version %d table 0x%016x, want 3 and the pinned table", data[22], binary.LittleEndian.Uint64(data[24:32]))
+	if data[22] != 4 || binary.LittleEndian.Uint64(data[24:32]) != 0xc84007e59c007f95 {
+		t.Fatalf("header version %d table 0x%016x, want 4 and the pinned table", data[22], binary.LittleEndian.Uint64(data[24:32]))
 	}
 }
 

@@ -263,6 +263,7 @@ func (c *Client) NewStreamWorker(opts StreamWorkerOptions, handler StreamRecordH
 		WithTimeout(opts.NetworkTimeout),
 		WithDebug(c.debug),
 		WithRetry(c.retry),
+		withKeyOf(c),
 	)
 
 	if err := workerClient.Connect(); err != nil {
@@ -274,6 +275,7 @@ func (c *Client) NewStreamWorker(opts StreamWorkerOptions, handler StreamRecordH
 		WithTimeout(opts.NetworkTimeout),
 		WithDebug(c.debug),
 		WithRetry(c.retry),
+		withKeyOf(c),
 	)
 	if err := ackClient.Connect(); err != nil {
 		workerClient.Close()
@@ -306,7 +308,9 @@ func (c *Client) NewStreamWorker(opts StreamWorkerOptions, handler StreamRecordH
 // with that error. Start fails with the limit error; a limit hit while
 // running is logged and backed off. A group read answered not found stops
 // the worker, and Start returns that error (IsNotFound): a worker that may
-// start before its stream exists should catch it and start again.
+// start before its stream exists should catch it and start again. So does
+// one refused for the client's key or its role, or for a namespace the key
+// can't see (IsUnauthorized, IsForbidden, IsNoNamespace).
 func (sw *StreamWorker) Start(ctx context.Context) error {
 	sw.runMu.Lock()
 	sw.ctx, sw.cancel = context.WithCancel(ctx)
@@ -469,12 +473,22 @@ func (sw *StreamWorker) pollStream(stream string, sem chan struct{}) error {
 						if sw.pollCtx.Err() != nil {
 							continue // a stop or drain; the loop top handles it
 						}
+						if notForThisKey(reconErr) {
+							sw.logger.Printf("Error: [%s] can't connect again, stopping: %v", stream, reconErr)
+							sw.cancel()
+							return reconErr
+						}
 						sw.logger.Printf("[%s] Reconnect failed: %v, retrying...", stream, reconErr)
 					}
 					sleepCtx(sw.pollCtx, time.Second)
 				} else if IsOutcomePending(err) {
 					// Reading again would resend it; the worker stops.
 					sw.logger.Printf("Error: [%s] group read committed but not applied, stopping: %v", stream, err)
+					sw.cancel()
+					return err
+				} else if notForThisKey(err) {
+					// Reading again would get the same refusal.
+					sw.logger.Printf("Error: [%s] group read refused, stopping: %v", stream, err)
 					sw.cancel()
 					return err
 				} else if IsNotFound(err) {

@@ -10,7 +10,8 @@ import (
 
 // RetryPolicy says how often a request the server refused without running
 // it is sent again. Only a refusal whose status is overloaded or
-// unavailable and whose Ran is RanNo is retried: the server says it never
+// unavailable (or limit with ReasonStartRate or ReasonStartsBusy, which
+// pass in moments) and whose Ran is RanNo is retried: the server says it never
 // ran, so resending is safe for any operation, writes included. Each retry
 // is a new request with a new id; the server routes it afresh. Two are not
 // retried: an unavailable with ReasonShardHalted, since the shard stays
@@ -18,6 +19,9 @@ import (
 // ReasonGroupHeldFull, since resending the read won't free the group.
 type RetryPolicy struct {
 	// MaxAttempts counts the first try; 1 (or less) turns retrying off.
+	// ReasonStartRate, ReasonStartsBusy and ReasonKeysBehind pass in moments:
+	// they are retried for 5 seconds, or the client's timeout if shorter,
+	// whatever the number of tries.
 	MaxAttempts int
 	// InitialBackoff is the ceiling of the first wait; each later ceiling
 	// doubles, up to MaxBackoff. Each wait is uniform in [0, ceiling].
@@ -25,8 +29,27 @@ type RetryPolicy struct {
 	MaxBackoff     time.Duration
 }
 
+// passesWithin is how long a refusal that passes by itself is waited out.
+var passesWithin = 5 * time.Second
+
+// within is d, or the client's timeout if shorter.
+func (c *Client) within(d time.Duration) time.Duration {
+	if c.timeout > 0 {
+		return min(d, c.timeout)
+	}
+	return d
+}
+
+// passesSoon reports whether a refusal is of a kind that passes in moments,
+// with nothing for anyone to do.
+func passesSoon(resp *rawResponse) bool {
+	var se *ServerError
+	return errors.As(newServerError(resp.Status, resp.Data), &se) &&
+		(se.Reason == ReasonStartRate || se.Reason == ReasonStartsBusy || se.Reason == ReasonKeysBehind)
+}
+
 // DefaultRetryPolicy waits at most about 350 ms in all before returning the
-// refusal.
+// refusal, save one that passes in moments (MaxAttempts).
 var DefaultRetryPolicy = RetryPolicy{
 	MaxAttempts:    4,
 	InitialBackoff: 50 * time.Millisecond,
@@ -53,7 +76,7 @@ func (p RetryPolicy) normalized() RetryPolicy {
 // didn't run, of a kind worth sending again. A refusal whose body doesn't
 // say whether it ran is not retried.
 func refusedUnrun(resp *rawResponse) bool {
-	if resp.Status != StatusOverloaded && resp.Status != StatusUnavailable {
+	if resp.Status != StatusOverloaded && resp.Status != StatusUnavailable && resp.Status != StatusLimit {
 		return false
 	}
 	return isRefusedUnrun(newServerError(resp.Status, resp.Data))
@@ -62,11 +85,15 @@ func refusedUnrun(resp *rawResponse) bool {
 // isRefusedUnrun reports whether err is a refusal the server says it didn't
 // run, of a kind worth trying again later. A halted shard stays halted
 // until an operator acts, and a full group stays full until records leave
-// it (or, at the shard's cap, other groups and queues drain).
+// it (or, at the shard's cap, other groups and queues drain). Of the limits,
+// only the two on starting runs pass by themselves.
 func isRefusedUnrun(err error) bool {
 	var se *ServerError
 	if !errors.As(err, &se) {
 		return false
+	}
+	if se.Status == StatusLimit {
+		return se.Ran == RanNo && (se.Reason == ReasonStartRate || se.Reason == ReasonStartsBusy)
 	}
 	return (se.Status == StatusOverloaded || se.Status == StatusUnavailable) && se.Ran == RanNo &&
 		se.Reason != ReasonShardHalted && se.Reason != ReasonGroupHeldFull

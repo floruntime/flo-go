@@ -191,7 +191,7 @@ func TestParseResponseHeader(t *testing.T) {
 			table   uint64
 			want    string
 		}{
-			{1, 0, "flo: server protocol 1, client protocol 3: upgrade the client"},
+			{1, 0, "flo: server protocol 1, client protocol 4: upgrade the client"},
 			{Version, TableHash + 1, fmt.Sprintf("flo: server table 0x%016x, client table 0x%016x: upgrade the client", TableHash+1, TableHash)},
 		} {
 			header := make([]byte, HeaderSize)
@@ -310,12 +310,11 @@ func TestParseActionInvokeResult(t *testing.T) {
 // 0x016 and 0x034 are known though no client call sends them.
 func TestOpCodesFollowTheServerTable(t *testing.T) {
 	ops := constsOfType(t, "types.go", "OpCode")["OpCode"]
-	for _, retired := range []uint64{0x014, 0x015} {
-		if name, ok := ops[retired]; ok {
-			t.Errorf("retired op 0x%03x is still %s", retired, name)
-		}
+	if name, ok := ops[0x015]; ok {
+		t.Errorf("retired op 0x015 is still %s", name)
 	}
 	for code, want := range map[uint64]string{
+		0x014: "OpNamespaceAlter",
 		0x016: "OpNamespaceEnsure",
 		0x030: "OpClusterStatus",
 		0x031: "OpClusterMembers",

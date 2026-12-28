@@ -17,15 +17,19 @@ import (
 // rather than a value and options.
 func isTableOp(op OpCode) bool {
 	switch op {
-	case OpKVPut, OpKVGet, OpKVMGet, OpKVDelete, OpKVScan, OpKVHistory,
+	case OpSystemAuth,
+		OpKVPut, OpKVGet, OpKVMGet, OpKVDelete, OpKVScan, OpKVHistory,
 		OpKVIncr, OpKVJsonGet, OpKVJsonSet, OpKVJsonDel,
 		OpKVBeginTxn, OpKVCommitTxn, OpKVRollbackTxn, OpKVExpire, OpKVExists,
-		OpNamespaceCreate, OpNamespaceDelete, OpNamespaceList, OpNamespaceInfo,
+		OpNamespaceCreate, OpNamespaceDelete, OpNamespaceList, OpNamespaceInfo, OpNamespaceAlter,
+		OpAuthPrincipalCreate, OpAuthPrincipalDisable, OpAuthPrincipalEnable, OpAuthPrincipalDelete,
+		OpAuthKeyCreate, OpAuthKeyRevoke, OpAuthKeyDelete, OpAuthGrant,
+		OpAuthUngrant, OpAuthList, OpAuthWouldDeny, OpAuthDenyKey,
 		OpStreamGroupList, OpStreamGroupMembers, OpStreamGroupSteal, OpStreamGroupDLQList, OpStreamGroupDLQRequeue, OpStreamGroupDLQDelete,
 		OpQueuePeek, OpQueueDLQList, OpQueueDLQRequeue, OpQueueDLQDelete, OpQueueDequeue, OpQueueComplete, OpQueueFail, OpQueueTouch, OpTSRead, OpTSInfo,
 		OpActionStatus, OpActionAwait, OpActionComplete, OpActionFail, OpActionTouch, OpActionInfo, OpActionHistory,
-		OpActionListRuns, OpActionRunDelete,
-		OpWorkflowHistory, OpWorkflowRunDelete,
+		OpActionListRuns, OpActionRunDelete, OpActionRunsDelete,
+		OpWorkflowHistory, OpWorkflowRunDelete, OpWorkflowRunsDelete,
 		OpWorkerList, OpWorkerInfo, OpProcessingRemove:
 		return true
 	}

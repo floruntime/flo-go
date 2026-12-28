@@ -10,8 +10,11 @@
 // Against a local Flo server (start fresh each run):
 //
 //	rm -rf /tmp/flo-processing-test
-//	./flo/zig-out/bin/flo server start --port 4453 --data-dir /tmp/flo-processing-test
+//	./flo/zig-out/bin/flo server start --dev --port 4453 --data-dir /tmp/flo-processing-test
 //	FLO_ENDPOINT=localhost:4453 go test -v -count=1 ./examples/processing/
+//
+// --dev asks clients for no key. For a server that asks for one, set
+// FLO_LIVE_API_KEY too.
 //
 // With testcontainers — pulls from ghcr.io (requires Docker):
 //
@@ -34,6 +37,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,8 +61,13 @@ func floImage() string {
 	return defaultImage
 }
 
+// containerKey is the first admin's key in a container this test starts, which
+// nothing but this test can use for long. Never write a real key in a program.
+var containerKey = "flo_key_80" + strings.Repeat("0", 14) + strings.Repeat("5a", 32)
+
 func TestMain(m *testing.M) {
 	endpoint := os.Getenv("FLO_ENDPOINT")
+	apiKey := os.Getenv("FLO_LIVE_API_KEY")
 
 	var container testcontainers.Container
 	if endpoint == "" {
@@ -70,7 +79,12 @@ func TestMain(m *testing.M) {
 		req := testcontainers.ContainerRequest{
 			Image:        image,
 			ExposedPorts: []string{"4453/tcp"},
-			Cmd:          []string{"server", "start", "--port", "4453"},
+			Cmd:          []string{"server", "start", "--port", "4453", "--bind", "0.0.0.0", "--no-metrics"},
+			Env: map[string]string{
+				"FLO_ADMIN_KEY": containerKey,
+				// Only this machine reaches the container's port.
+				"FLO_PLAINTEXT_CLIENTS": "trusted-network",
+			},
 			WaitingFor: wait.ForListeningPort("4453/tcp").
 				WithStartupTimeout(60 * time.Second),
 		}
@@ -86,10 +100,15 @@ func TestMain(m *testing.M) {
 		host, _ := container.Host(ctx)
 		port, _ := container.MappedPort(ctx, "4453")
 		endpoint = fmt.Sprintf("%s:%s", host, port.Port())
+		apiKey = containerKey
 		log.Printf("Flo container ready at %s", endpoint)
 	}
 
-	client = flo.NewClient(endpoint, flo.WithNamespace("e2e"))
+	opts := []flo.ClientOption{flo.WithNamespace("e2e")}
+	if apiKey != "" {
+		opts = append(opts, flo.WithAPIKey(apiKey))
+	}
+	client = flo.NewClient(endpoint, opts...)
 	if err := client.Connect(); err != nil {
 		log.Fatalf("Failed to connect to Flo at %s: %v", endpoint, err)
 	}
