@@ -25,7 +25,7 @@ import (
 // Protocol constants
 const (
 	Magic      uint32 = 0x004F4C46 // "FLO\0" in little-endian
-	Version    uint8  = 0x03
+	Version    uint8  = 0x04
 	HeaderSize        = 32
 
 	// TableHash is the hash of the op table this SDK was built for, written
@@ -33,7 +33,7 @@ const (
 	// the request, and its answers carry its own hash, which this client
 	// refuses. CI's live tests run against the flo commit in
 	// .github/flo-ref.env: change both in one commit.
-	TableHash uint64 = 0x3d5d24f04b93fe12
+	TableHash uint64 = 0xc84007e59c007f95
 
 	// Size limits (for client-side validation)
 	MaxNamespaceSize = 255
@@ -57,14 +57,31 @@ type OpCode uint16
 const (
 	// ── System (0x000 – 0x00F) ──
 	OpPing OpCode = 0x000
+	// OpSystemAuth asks what the server makes of the connection's key.
+	OpSystemAuth OpCode = 0x005
 
 	// ── Namespace (0x010 – 0x02F) ──
 	OpNamespaceCreate OpCode = 0x010
 	OpNamespaceDelete OpCode = 0x011
 	OpNamespaceList   OpCode = 0x012
 	OpNamespaceInfo   OpCode = 0x013
+	OpNamespaceAlter  OpCode = 0x014
 	// OpNamespaceEnsure is sent shard to shard, never by a client.
 	OpNamespaceEnsure OpCode = 0x016
+
+	// Keys and who holds them: served on the server's admin socket alone.
+	OpAuthPrincipalCreate  OpCode = 0x050
+	OpAuthPrincipalDisable OpCode = 0x051
+	OpAuthPrincipalEnable  OpCode = 0x052
+	OpAuthPrincipalDelete  OpCode = 0x053
+	OpAuthKeyCreate        OpCode = 0x054
+	OpAuthKeyRevoke        OpCode = 0x055
+	OpAuthKeyDelete        OpCode = 0x056
+	OpAuthGrant            OpCode = 0x057
+	OpAuthUngrant          OpCode = 0x058
+	OpAuthList             OpCode = 0x059
+	OpAuthWouldDeny        OpCode = 0x05A
+	OpAuthDenyKey          OpCode = 0x05B
 
 	// ── Cluster (0x030 – 0x04F) ──
 	OpClusterStatus  OpCode = 0x030
@@ -146,19 +163,20 @@ const (
 	OpTSInfo      OpCode = 0x1A7
 
 	// ── Actions (0x300 – 0x31F) ──
-	OpActionRegister  OpCode = 0x300
-	OpActionInvoke    OpCode = 0x301
-	OpActionStatus    OpCode = 0x302
-	OpActionList      OpCode = 0x303
-	OpActionListRuns  OpCode = 0x304
-	OpActionDelete    OpCode = 0x305
-	OpActionAwait     OpCode = 0x30A
-	OpActionComplete  OpCode = 0x30B
-	OpActionFail      OpCode = 0x30C
-	OpActionTouch     OpCode = 0x30D
-	OpActionInfo      OpCode = 0x30F
-	OpActionHistory   OpCode = 0x310
-	OpActionRunDelete OpCode = 0x311
+	OpActionRegister   OpCode = 0x300
+	OpActionInvoke     OpCode = 0x301
+	OpActionStatus     OpCode = 0x302
+	OpActionList       OpCode = 0x303
+	OpActionListRuns   OpCode = 0x304
+	OpActionDelete     OpCode = 0x305
+	OpActionAwait      OpCode = 0x30A
+	OpActionComplete   OpCode = 0x30B
+	OpActionFail       OpCode = 0x30C
+	OpActionTouch      OpCode = 0x30D
+	OpActionInfo       OpCode = 0x30F
+	OpActionHistory    OpCode = 0x310
+	OpActionRunDelete  OpCode = 0x311
+	OpActionRunsDelete OpCode = 0x312
 
 	// ── Workers (0x320 – 0x33F) ──
 	OpWorkerRegister   OpCode = 0x320
@@ -181,6 +199,7 @@ const (
 	OpWorkflowEnable          OpCode = 0x349
 	OpWorkflowListDefinitions OpCode = 0x34A
 	OpWorkflowRunDelete       OpCode = 0x34B
+	OpWorkflowRunsDelete      OpCode = 0x34C
 
 	// ── Processing (0x360 – 0x37F) ──
 	OpProcessingSubmit OpCode = 0x360
@@ -214,9 +233,12 @@ const (
 	// StatusNoNamespace: the namespace the request names doesn't exist.
 	// Not StatusNotFound, which is a missing key.
 	StatusNoNamespace StatusCode = 14
-	// StatusLimit: the node is at a limit built into it (ErrLimit). The
-	// reason names which; it never ran.
+	// StatusLimit: the node, shard or namespace is at one of its limits
+	// (ErrLimit). The reason names which; it never ran.
 	StatusLimit StatusCode = 15
+	// StatusForbidden: the key may act on the namespace, but its role there
+	// is too low for the request (ErrForbidden). It never ran.
+	StatusForbidden StatusCode = 16
 )
 
 // ResponseStale is the answer flag on a read served by a shard that can't
@@ -259,6 +281,8 @@ func (s StatusCode) String() string {
 		return "No such namespace"
 	case StatusLimit:
 		return "At a limit: delete something first, or give the node more memory"
+	case StatusForbidden:
+		return "Forbidden: the key's role on the namespace is too low"
 	default:
 		return fmt.Sprintf("Unknown status %d", uint8(s))
 	}
@@ -1971,6 +1995,51 @@ const (
 	// hasn't ended (IsRunLive). Delete an action run once it ends; cancel a
 	// workflow run first.
 	ReasonRunLive Reason = 39
+	// ReasonHistoryQuota: Status limit: the namespace's run history on this
+	// shard is at its part of the quota, or this run's could pass it. Delete
+	// ended runs, or raise the quota.
+	ReasonHistoryQuota Reason = 40
+	// ReasonStartRate: Status limit: runs are being started faster than the
+	// namespace's start rate allows. The client sends the start again after a
+	// short wait, as it does for overloaded.
+	ReasonStartRate Reason = 41
+	// ReasonMemoryShare: Status limit: the namespace's runs are at its limit
+	// on this shard, or the shard's memory for runs is full. Delete runs to
+	// start more, or retry later.
+	ReasonMemoryShare Reason = 42
+	// ReasonConnectionsPerAddress: Status limit: this client's address already
+	// holds as many connections as one address may. The server says so on the
+	// new connection and closes it. Close some, or ask the operator to raise
+	// max_connections_per_address.
+	ReasonConnectionsPerAddress Reason = 43
+	// ReasonUnsaved: On keys and grants: what was asked for isn't known to be
+	// on the node's disk yet, so a crash now could undo it. Ask again before
+	// relying on it.
+	ReasonUnsaved Reason = 44
+	// ReasonEarlierWrite: Status overloaded: a write sent earlier on this
+	// connection hasn't applied yet, so this request was not run. The client
+	// retries it; the write is answered on its own.
+	ReasonEarlierWrite Reason = 45
+	// ReasonStartsBusy: Status limit: the shard is starting runs as fast as
+	// it may, for all its namespaces together. The client sends the start
+	// again after a short wait, as it does for overloaded.
+	ReasonStartsBusy Reason = 46
+	// ReasonNoKey: Status unauthorized: the server asks for a key and this
+	// connection sent none.
+	ReasonNoKey Reason = 47
+	// ReasonBadKey: Status unauthorized: the key isn't one that works here.
+	// The operator can see why; the answer doesn't say.
+	ReasonBadKey Reason = 48
+	// ReasonKeyNotVisible: Status unavailable: the key is newer than what
+	// this shard has of the keys. The client retries it.
+	ReasonKeyNotVisible Reason = 49
+	// ReasonKeysBehind: Status unavailable: the shard can't judge keys until
+	// it has the newest list of them: it just started, or one was just
+	// revoked. The client retries it.
+	ReasonKeysBehind Reason = 50
+	// ReasonRoleTooLow: Status forbidden: the key may act on the namespace,
+	// but its role there is too low for this.
+	ReasonRoleTooLow Reason = 51
 )
 
 var reasonNames = map[Reason]string{
@@ -1987,6 +2056,10 @@ var reasonNames = map[Reason]string{
 	ReasonShardHalted: "shard_halted", ReasonAdminOnly: "admin_only", ReasonJobRunning: "job_running",
 	ReasonMemoryBudget: "memory_budget", ReasonQueueFull: "queue_full", ReasonGroupHeldFull: "group_held_full",
 	ReasonSkippedByRepair: "skipped_by_repair", ReasonRunLive: "run_live",
+	ReasonHistoryQuota: "history_quota", ReasonStartRate: "start_rate", ReasonMemoryShare: "memory_share",
+	ReasonConnectionsPerAddress: "connections_per_address", ReasonUnsaved: "unsaved", ReasonEarlierWrite: "earlier_write",
+	ReasonStartsBusy: "starts_busy", ReasonNoKey: "no_key", ReasonBadKey: "bad_key",
+	ReasonKeyNotVisible: "key_not_visible", ReasonKeysBehind: "keys_behind", ReasonRoleTooLow: "role_too_low",
 }
 
 // Known reports whether this SDK knows the reason. A newer server's reason

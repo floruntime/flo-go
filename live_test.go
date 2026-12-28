@@ -5,7 +5,9 @@ package flo
 // version check. FLO_EXPIRY_ENDPOINT names a second one whose config removes a
 // worker after a second of silence ([workers] heartbeat_timeout_ms and
 // remove_after_ms = 1000). Without their endpoint they skip, except under
-// CI=1, where a missing server is a failure, not a skip.
+// CI=1, where a missing server is a failure, not a skip. FLO_LIVE_API_KEY is
+// the key both servers take, if they ask for one. It isn't FLO_API_KEY, which
+// the tests with a stand-in server would send too.
 
 import (
 	"bytes"
@@ -19,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -41,6 +44,41 @@ func liveEnv(t *testing.T, name string) string {
 	return endpoint
 }
 
+// liveNamespaces are the ones the server's operator made for this run, in
+// FLO_LIVE_NAMESPACES, comma-separated: a client with a key may make only 32
+// itself, fewer than there are tests.
+var liveNamespaces struct {
+	sync.Mutex
+	read bool
+	left []string
+}
+
+// liveNamespace is one no other test has.
+func liveNamespace() string {
+	l := &liveNamespaces
+	l.Lock()
+	defer l.Unlock()
+	if !l.read {
+		l.read = true
+		if made := os.Getenv("FLO_LIVE_NAMESPACES"); made != "" {
+			l.left = strings.Split(made, ",")
+		}
+	}
+	if len(l.left) > 0 {
+		name := l.left[0]
+		l.left = l.left[1:]
+		return name
+	}
+	return newNamespace()
+}
+
+// newNamespace is a name nobody has made a namespace of.
+func newNamespace() string {
+	suffix := make([]byte, 4)
+	_, _ = rand.Read(suffix)
+	return "live-" + hex.EncodeToString(suffix)
+}
+
 // liveClient is a connected client in a namespace of its own, so tests on
 // one server don't see each other's keys, streams or actions.
 func liveClient(t *testing.T) *Client {
@@ -50,9 +88,16 @@ func liveClient(t *testing.T) *Client {
 
 func liveClientAt(t *testing.T, endpoint string) *Client {
 	t.Helper()
-	suffix := make([]byte, 4)
-	_, _ = rand.Read(suffix)
-	c := NewClient(endpoint, WithNamespace("live-"+hex.EncodeToString(suffix)), WithTimeout(10*time.Second))
+	return liveClientIn(t, endpoint, liveNamespace())
+}
+
+func liveClientIn(t *testing.T, endpoint, namespace string) *Client {
+	t.Helper()
+	opts := []ClientOption{WithNamespace(namespace), WithTimeout(10 * time.Second)}
+	if key := os.Getenv("FLO_LIVE_API_KEY"); key != "" {
+		opts = append(opts, WithAPIKey(key))
+	}
+	c := NewClient(endpoint, opts...)
 	if err := c.Connect(); err != nil {
 		t.Fatalf("connect %s: %v", endpoint, err)
 	}
@@ -293,8 +338,7 @@ func TestLiveStreamInfoOfAnUnknownStreamIsNotFound(t *testing.T) {
 }
 
 func TestLiveReadInANamespaceNeverCreatedIsNoNamespace(t *testing.T) {
-	c := liveClient(t)
-	// liveClient's namespace is fresh and nothing has written to it.
+	c := liveClientIn(t, liveEndpoint(t), newNamespace())
 	if _, err := c.KV.Get("absent", nil); !IsNoNamespace(err) || IsNotFound(err) {
 		t.Fatalf("kv get: %v, want ErrNoNamespace", err)
 	}

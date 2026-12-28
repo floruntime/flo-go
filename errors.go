@@ -96,7 +96,9 @@ var (
 	// ErrConflict indicates a conflict (e.g., CAS version mismatch).
 	ErrConflict = &ServerError{Status: StatusConflict}
 
-	// ErrUnauthorized indicates authentication required or failed.
+	// ErrUnauthorized matches a request refused for its key: the server asks
+	// for one and the client has none (ReasonNoKey), or the key isn't one
+	// that works there (ReasonBadKey). Never sent again.
 	ErrUnauthorized = &ServerError{Status: StatusUnauthorized}
 
 	// ErrOverloaded indicates the server is overloaded.
@@ -121,17 +123,22 @@ var (
 	// ErrNoNamespace indicates the namespace the request names doesn't
 	// exist. ErrNotFound doesn't match it: that is a missing key, action or
 	// other thing inside a namespace. Reads, lists and scans in a namespace
-	// that was never created return it; a write creates the namespace.
+	// that was never created return it; a write creates the namespace. So
+	// does any request whose key has no role on the namespace. Never sent
+	// again.
 	ErrNoNamespace = &ServerError{Status: StatusNoNamespace}
 
-	// ErrLimit matches a refusal from a node at a limit built into the
-	// server: its memory budget, or as many actions (counted per shard),
-	// workflow definitions or workflow runs as it keeps. The error is a
-	// *ServerError whose Reason names the limit and whose Message is the
-	// server's. No setting raises these limits: retrying won't clear one
-	// until something is deleted, or the node is given more memory. It
-	// doesn't mean permanent, but no retry loop in this SDK resends it. It
-	// never ran.
+	// ErrForbidden matches a request refused because its key's role on the
+	// namespace is too low (ReasonRoleTooLow); the error's Message is the
+	// server's. Never sent again.
+	ErrForbidden = &ServerError{Status: StatusForbidden}
+
+	// ErrLimit matches a refusal from a node, shard or namespace at one of
+	// its limits. The error is a *ServerError whose Reason names the limit
+	// and whose Message is the server's. Retrying won't clear one until
+	// something is deleted or the operator raises it, so the client doesn't
+	// resend it, save one with ReasonStartRate or ReasonStartsBusy: those pass
+	// in moments, and are returned once the client's retries ran out. It never ran.
 	ErrLimit = &ServerError{Status: StatusLimit}
 
 	// ErrQueueFull matches an enqueue refused because the queue, or the
@@ -309,9 +316,15 @@ func IsBadRequest(err error) bool {
 	return errors.Is(err, ErrBadRequest)
 }
 
-// IsUnauthorized returns true if the error is an unauthorized error.
+// IsUnauthorized reports a request refused for its key (ErrUnauthorized).
 func IsUnauthorized(err error) bool {
 	return errors.Is(err, ErrUnauthorized)
+}
+
+// IsForbidden reports a request refused because its key's role on the
+// namespace is too low (ErrForbidden).
+func IsForbidden(err error) bool {
+	return errors.Is(err, ErrForbidden)
 }
 
 // IsOverloaded returns true if the error is an overloaded error.

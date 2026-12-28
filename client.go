@@ -20,6 +20,9 @@ type Client struct {
 	timeout   time.Duration
 	debug     bool
 	retry     RetryPolicy
+	// apiKey is a pointer so that printing a Client never prints it.
+	apiKey  *string
+	trusted bool
 
 	conn net.Conn
 	// live mirrors conn for readers that don't hold mu (IsConnected,
@@ -76,6 +79,7 @@ func NewClient(endpoint string, opts ...ClientOption) *Client {
 	for _, opt := range opts {
 		opt(c)
 	}
+	c.resolveKey()
 
 	c.KV = &KVClient{client: c}
 	c.Queue = &QueueClient{client: c}
@@ -88,19 +92,30 @@ func NewClient(endpoint string, opts ...ClientOption) *Client {
 	return c
 }
 
-// Connect establishes a connection to the server.
+// Connect establishes a connection to the server. With a key it also waits
+// until the server has judged it: a key the server refuses fails Connect with
+// that refusal (IsUnauthorized), and one it can't judge within 5 seconds, or
+// the client's timeout if shorter, with one that may pass (IsUnavailable).
 func (c *Client) Connect() error {
+	if err := c.checkKey(); err != nil {
+		return err
+	}
 	host, port, err := parseEndpoint(c.endpoint)
 	if err != nil {
 		return err
 	}
 
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	start := time.Now()
 	dialer := net.Dialer{Timeout: c.timeout}
 
 	conn, err := dialer.Dial("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("%w: %s - %v", ErrConnectionFailed, c.endpoint, err)
+	}
+	if err := c.showKey(context.Background(), conn, start); err != nil {
+		conn.Close()
+		return err
 	}
 
 	c.conn = conn
@@ -151,8 +166,13 @@ func (c *Client) Reconnect() error {
 
 // ReconnectWithContext closes the existing connection and establishes a new one,
 // retrying with exponential backoff (1s → 2s → 4s → ... capped at 30s) until
-// the connection succeeds or the context is cancelled.
+// the connection succeeds or the context is cancelled. A key that can't be
+// used (ErrInvalidAPIKey, ErrKeyOffLoopback) or that the server refuses
+// (IsUnauthorized) fails it at once.
 func (c *Client) ReconnectWithContext(ctx context.Context) error {
+	if err := c.checkKey(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	if c.conn != nil {
 		c.conn.Close()
@@ -177,8 +197,17 @@ func (c *Client) ReconnectWithContext(ctx context.Context) error {
 		default:
 		}
 
+		start := time.Now()
 		dialer := net.Dialer{Timeout: c.timeout}
 		conn, dialErr := dialer.DialContext(ctx, "tcp", addr)
+		if dialErr == nil {
+			if dialErr = c.showKey(ctx, conn, start); dialErr != nil {
+				conn.Close()
+				if notForThisKey(dialErr) {
+					return dialErr
+				}
+			}
+		}
 		if dialErr == nil {
 			c.mu.Lock()
 			if c.live.Load() != nil {
@@ -302,15 +331,31 @@ func (c *Client) getNamespace(override string) string {
 }
 
 // sendRequest sends a request and receives the response, sending it again
-// as c.retry allows while the server refuses it without running it.
+// as c.retry allows while the server refuses it without running it. What
+// passes in moments is waited out for passesWithin, however many tries that
+// takes.
 func (c *Client) sendRequest(opCode OpCode, namespace string, key, value, options []byte) (*rawResponse, error) {
 	wait := backoff{initial: c.retry.InitialBackoff, max: c.retry.MaxBackoff}
-	for attempt := 1; ; attempt++ {
+	attempt := 1
+	var until time.Time
+	for {
 		resp, err := c.sendOnce(opCode, namespace, key, value, options)
-		if err != nil || attempt >= c.retry.MaxAttempts || !refusedUnrun(resp) {
+		if err != nil || c.retry.MaxAttempts <= 1 || !refusedUnrun(resp) {
 			return resp, err
 		}
 		d := wait.next()
+		if passesSoon(resp) {
+			if until.IsZero() {
+				until = time.Now().Add(c.within(passesWithin))
+			}
+			left := time.Until(until)
+			if left <= 0 {
+				return resp, nil
+			}
+			d = min(d, left)
+		} else if attempt++; attempt > c.retry.MaxAttempts {
+			return resp, nil
+		}
 		if c.debug {
 			log.Printf("[flo] %s, not run: retrying in %v", resp.Status, d)
 		}
@@ -340,16 +385,14 @@ func (c *Client) sendOnce(opCode OpCode, namespace string, key, value, options [
 		log.Printf("[flo] -> %d ns=%s key=%q", opCode, namespace, key)
 	}
 
-	resp, err := c.exchange(request, waitMS(opCode, value, options))
-	if err == nil && resp.RequestID != requestID {
-		if resp.RequestID == 0 && resp.Status != StatusOK {
-			// The server answers a request it can't parse with id 0, then
-			// closes the connection; its error says why.
-			err = newServerError(resp.Status, resp.Data)
-		} else {
-			err = fmt.Errorf("%w: response is for request %d, expected %d", errResponseMismatch, resp.RequestID, requestID)
-		}
+	var deadline time.Time
+	if c.timeout > 0 {
+		// Longer for a blocking operation (Stream Read, Queue Dequeue, Action
+		// Await, a waiting KV Get), so it doesn't fire before the server's
+		// blocking period ends.
+		deadline = time.Now().Add(c.timeout + time.Duration(waitMS(opCode, value, options))*time.Millisecond)
 	}
+	resp, err := c.exchange(c.conn, request, requestID, deadline)
 	if err != nil {
 		// The server may still answer this request (e.g. after a client-side
 		// deadline); on a reused connection that late reply would be read as
@@ -362,25 +405,36 @@ func (c *Client) sendOnce(opCode OpCode, namespace string, key, value, options [
 	return resp, nil
 }
 
-// exchange writes a serialized request and reads its response. The caller
-// holds c.mu.
-func (c *Client) exchange(request []byte, waitMs uint64) (*rawResponse, error) {
-	// Set timeout — extend deadline for blocking operations (Stream Read,
-	// Queue Dequeue, Action Await, a waiting KV Get) so the TCP deadline
-	// doesn't fire before the server's blocking period expires.
-	if c.timeout > 0 {
-		deadline := c.timeout + time.Duration(waitMs)*time.Millisecond
-		c.conn.SetDeadline(time.Now().Add(deadline))
-	}
+// exchange writes a serialized request on conn, which nothing else uses
+// meanwhile, and reads its response by deadline (zero: whenever it comes).
+func (c *Client) exchange(conn net.Conn, request []byte, requestID uint64, deadline time.Time) (*rawResponse, error) {
+	conn.SetDeadline(deadline)
 
-	// Send request
-	if _, err := c.conn.Write(request); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrUnexpectedEOF, err)
+	_, sendErr := conn.Write(request)
+	resp, err := c.readResponse(conn)
+	if err == nil && resp.RequestID == requestID && sendErr == nil {
+		return resp, nil
 	}
+	if err == nil && resp.RequestID == 0 && resp.Status != StatusOK {
+		// The server answers a request it can't parse with id 0, and says so
+		// too when it won't take the connection, or won't keep it; then it
+		// closes, which can fail the write. Its error says why.
+		return nil, newServerError(resp.Status, resp.Data)
+	}
+	if sendErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnexpectedEOF, sendErr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("%w: response is for request %d, expected %d", errResponseMismatch, resp.RequestID, requestID)
+}
 
+// readResponse reads one answer.
+func (c *Client) readResponse(conn net.Conn) (*rawResponse, error) {
 	// Read response header
 	header := make([]byte, HeaderSize)
-	if _, err := io.ReadFull(c.conn, header); err != nil {
+	if _, err := io.ReadFull(conn, header); err != nil {
 		return nil, fmt.Errorf("%w: reading header: %v", ErrUnexpectedEOF, err)
 	}
 
@@ -400,7 +454,7 @@ func (c *Client) exchange(request []byte, waitMs uint64) (*rawResponse, error) {
 	var data []byte
 	if dataLen > 0 {
 		data = make([]byte, dataLen)
-		if _, err := io.ReadFull(c.conn, data); err != nil {
+		if _, err := io.ReadFull(conn, data); err != nil {
 			return nil, fmt.Errorf("%w: reading data: %v", ErrUnexpectedEOF, err)
 		}
 	}
